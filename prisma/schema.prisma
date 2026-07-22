@@ -1,0 +1,439 @@
+// ============================================================================
+// Enterprise Shuttle Management Platform — Core Data Model
+// Multi-tenant: every row that belongs to a tenant carries organizationId.
+// Platform Owner (role PLATFORM_OWNER) is the only role that spans tenants.
+// ============================================================================
+
+generator client {
+  provider      = "prisma-client-js"
+  binaryTargets = ["native", "linux-musl-openssl-3.0.x"]
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ---------------------------------------------------------------------------
+// Enums
+// ---------------------------------------------------------------------------
+
+enum Role {
+  PLATFORM_OWNER
+  ORG_ADMIN
+  DISPATCHER
+  DRIVER
+  PASSENGER
+}
+
+enum SubscriptionPlan {
+  TRIAL
+  PREMIUM
+  ENTERPRISE
+}
+
+enum SubscriptionStatus {
+  ACTIVE
+  TRIALING
+  EXPIRED
+  SUSPENDED
+  CANCELLED
+}
+
+enum OrganizationStatus {
+  ACTIVE
+  SUSPENDED
+  DELETED
+}
+
+enum VehicleType {
+  SEDAN
+  VAN
+  MINIBUS
+  BUS
+  SHUTTLE
+}
+
+enum FuelType {
+  PETROL
+  DIESEL
+  ELECTRIC
+  HYBRID
+  CNG
+}
+
+enum DriverStatus {
+  ACTIVE
+  SUSPENDED
+  ON_BREAK
+  OFFLINE
+}
+
+enum RouteStatus {
+  ACTIVE
+  INACTIVE
+  DRAFT
+}
+
+enum BookingStatus {
+  PENDING
+  CONFIRMED
+  WAITLISTED
+  IN_PROGRESS
+  COMPLETED
+  CANCELLED
+  NO_SHOW
+}
+
+enum TripStatus {
+  SCHEDULED
+  BOARDING
+  IN_PROGRESS
+  COMPLETED
+  CANCELLED
+  DELAYED
+}
+
+// ---------------------------------------------------------------------------
+// Platform-level
+// ---------------------------------------------------------------------------
+
+model Organization {
+  id            String             @id @default(uuid())
+  name          String
+  slug          String             @unique
+  country       String
+  city          String
+  timezone      String             @default("UTC")
+  currency      String             @default("USD")
+  defaultLocale String             @default("en")
+  status        OrganizationStatus @default(ACTIVE)
+  logoUrl       String?
+  contactEmail  String
+  contactPhone  String?
+
+  subscription  Subscription?
+  users         User[]
+  drivers       Driver[]
+  vehicles      Vehicle[]
+  routes        Route[]
+  pickupPoints  PickupPoint[]
+  bookings      Booking[]
+  trips         Trip[]
+  auditLogs     AuditLog[]
+  supportTickets SupportTicket[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([status])
+  @@map("organizations")
+}
+
+model Subscription {
+  id             String             @id @default(uuid())
+  organization   Organization       @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  organizationId String             @unique
+  plan           SubscriptionPlan   @default(TRIAL)
+  status         SubscriptionStatus @default(TRIALING)
+  startDate      DateTime           @default(now())
+  expiryDate     DateTime
+  autoRenew      Boolean            @default(true)
+  seatsAllowed   Int                @default(50)
+  priceMonthly   Decimal            @default(0) @db.Decimal(10, 2)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([status, expiryDate])
+  @@map("subscriptions")
+}
+
+// ---------------------------------------------------------------------------
+// Users & Auth (RBAC). PLATFORM_OWNER users have organizationId = null.
+// ---------------------------------------------------------------------------
+
+model User {
+  id             String   @id @default(uuid())
+  organization   Organization? @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  organizationId String?
+  role           Role
+  email          String   @unique
+  phone          String?  @unique
+  passwordHash   String
+  firstName      String
+  lastName       String
+  isActive       Boolean  @default(true)
+  twoFactorEnabled Boolean @default(false)
+
+  driverProfile  Driver?
+  passengerProfile Passenger?
+  refreshTokens  RefreshToken[]
+  auditLogs      AuditLog[]
+  devices        UserDevice[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([organizationId, role])
+  @@map("users")
+}
+
+model RefreshToken {
+  id        String   @id @default(uuid())
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  userId    String
+  tokenHash String
+  expiresAt DateTime
+  revoked   Boolean  @default(false)
+  deviceId  String?
+  createdAt DateTime @default(now())
+
+  @@index([userId])
+  @@map("refresh_tokens")
+}
+
+model UserDevice {
+  id        String   @id @default(uuid())
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  userId    String
+  fcmToken  String
+  platform  String   // ios | android | web
+  lastSeen  DateTime @default(now())
+
+  @@unique([userId, fcmToken])
+  @@map("user_devices")
+}
+
+// ---------------------------------------------------------------------------
+// Drivers & Vehicles
+// ---------------------------------------------------------------------------
+
+model Driver {
+  id             String       @id @default(uuid())
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  organizationId String
+  user           User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  userId         String       @unique
+  licenseNumber  String
+  licenseExpiry  DateTime
+  status         DriverStatus @default(ACTIVE)
+  rating         Decimal      @default(5.0) @db.Decimal(2, 1)
+  currentLat     Float?
+  currentLng     Float?
+  lastLocationAt DateTime?
+
+  vehicle        Vehicle?
+  trips          Trip[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([organizationId, status])
+  @@map("drivers")
+}
+
+model Vehicle {
+  id                String       @id @default(uuid())
+  organization      Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  organizationId    String
+  registrationNo    String
+  type              VehicleType
+  capacity          Int
+  wheelchairAccess  Boolean      @default(false)
+  fuelType          FuelType     @default(PETROL)
+  insuranceExpiry   DateTime?
+  lastMaintenanceAt DateTime?
+  assignedDriver    Driver?      @relation(fields: [assignedDriverId], references: [id])
+  assignedDriverId  String?      @unique
+  isActive          Boolean      @default(true)
+
+  routes            Route[]
+  trips             Trip[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([organizationId, registrationNo])
+  @@index([organizationId])
+  @@map("vehicles")
+}
+
+// ---------------------------------------------------------------------------
+// Routes & Points
+// ---------------------------------------------------------------------------
+
+model PickupPoint {
+  id             String       @id @default(uuid())
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  organizationId String
+  name           String
+  address        String
+  lat            Float
+  lng            Float
+  isActive       Boolean      @default(true)
+
+  routesAsPickup      RouteStop[] @relation("PickupStops")
+
+  createdAt DateTime @default(now())
+
+  @@index([organizationId])
+  @@map("pickup_points")
+}
+
+model Route {
+  id             String       @id @default(uuid())
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  organizationId String
+  name           String
+  status         RouteStatus  @default(DRAFT)
+  vehicle        Vehicle?     @relation(fields: [vehicleId], references: [id])
+  vehicleId      String?
+  estimatedMinutes Int
+  maxCapacity    Int
+
+  stops          RouteStop[]
+  schedules      Schedule[]
+  trips          Trip[]
+  bookings       Booking[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([organizationId, status])
+  @@map("routes")
+}
+
+// Ordered stop list per route (pickup and/or destination points, sequenced)
+model RouteStop {
+  id            String      @id @default(uuid())
+  route         Route       @relation(fields: [routeId], references: [id], onDelete: Cascade)
+  routeId       String
+  pickupPoint   PickupPoint @relation("PickupStops", fields: [pickupPointId], references: [id])
+  pickupPointId String
+  sequenceOrder Int
+  isDestination Boolean     @default(false)
+
+  @@unique([routeId, sequenceOrder])
+  @@map("route_stops")
+}
+
+model Schedule {
+  id           String   @id @default(uuid())
+  route        Route    @relation(fields: [routeId], references: [id], onDelete: Cascade)
+  routeId      String
+  daysOfWeek   Int[]    // 0=Sunday .. 6=Saturday
+  departureTime String  // "HH:mm" in the organization's timezone
+  isRecurring  Boolean  @default(true)
+  validFrom    DateTime @default(now())
+  validUntil   DateTime?
+
+  @@index([routeId])
+  @@map("schedules")
+}
+
+// A concrete, dated occurrence of a route+schedule that passengers board
+model Trip {
+  id             String       @id @default(uuid())
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  organizationId String
+  route          Route        @relation(fields: [routeId], references: [id])
+  routeId        String
+  vehicle        Vehicle      @relation(fields: [vehicleId], references: [id])
+  vehicleId      String
+  driver         Driver       @relation(fields: [driverId], references: [id])
+  driverId       String
+  scheduledDeparture DateTime
+  actualDeparture    DateTime?
+  actualArrival      DateTime?
+  status         TripStatus   @default(SCHEDULED)
+  seatsBooked    Int          @default(0)
+
+  bookings       Booking[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([organizationId, status, scheduledDeparture])
+  @@map("trips")
+}
+
+// ---------------------------------------------------------------------------
+// Passengers & Bookings
+// ---------------------------------------------------------------------------
+
+model Passenger {
+  id             String   @id @default(uuid())
+  user           User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  userId         String   @unique
+  homeCity       String?
+
+  bookings       Booking[]
+
+  createdAt DateTime @default(now())
+
+  @@map("passengers")
+}
+
+model Booking {
+  id             String        @id @default(uuid())
+  organization   Organization  @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  organizationId String
+  passenger      Passenger     @relation(fields: [passengerId], references: [id])
+  passengerId    String
+  route          Route         @relation(fields: [routeId], references: [id])
+  routeId        String
+  trip           Trip?         @relation(fields: [tripId], references: [id])
+  tripId         String?
+  pickupPointId  String
+  destinationPointId String
+  seatCount      Int           @default(1)
+  status         BookingStatus @default(PENDING)
+  qrCode         String        @unique
+  isRecurring    Boolean       @default(false)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([organizationId, status])
+  @@index([tripId])
+  @@map("bookings")
+}
+
+// ---------------------------------------------------------------------------
+// Support & Audit
+// ---------------------------------------------------------------------------
+
+model SupportTicket {
+  id             String       @id @default(uuid())
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  organizationId String
+  raisedByUserId String
+  subject        String
+  message        String
+  status         String       @default("OPEN")
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([organizationId, status])
+  @@map("support_tickets")
+}
+
+model AuditLog {
+  id             String        @id @default(uuid())
+  organization   Organization? @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  organizationId String?
+  user           User?         @relation(fields: [userId], references: [id])
+  userId         String?
+  action         String
+  entityType     String
+  entityId       String?
+  metadata       Json?
+  ipAddress      String?
+
+  createdAt DateTime @default(now())
+
+  @@index([organizationId, entityType])
+  @@map("audit_logs")
+}
